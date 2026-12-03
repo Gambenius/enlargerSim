@@ -8,12 +8,6 @@ import streamlit as st
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 
-PAPER_PRESETS = {
-    "A4": (210.0, 297.0),
-    "A3": (297.0, 420.0),
-    "8x10 in": (203.2, 254.0),
-    "5x7 in": (127.0, 177.8),
-}
 APERTURES = (2.8, 4.0, 5.6, 8.0, 11.0, 16.0, 22.0, 32.0)
 PAPER_LAMBDA_MM = 0.00055
 
@@ -108,14 +102,15 @@ def render_print(
     paper_height_mm: float,
     magnification: float,
     focal_length_mm: float,
+    lens_to_paper_mm: float,
     aperture: float,
     circle_of_confusion_mm: float,
     lift_mm: float,
+    border_width_mm: float,
     orientation: str,
     focus_offset_mm: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
     """Warp, blur, and return the print, its focus maps, and measured optics."""
-    lens_to_paper_mm = focal_length_mm * (1.0 + magnification)
     edge_length = paper_width_mm if orientation in ("Left edge lifted", "Right edge lifted") else paper_height_mm
     theta = float(np.arcsin(np.clip(lift_mm / edge_length, 0.0, 1.0)))
 
@@ -133,27 +128,21 @@ def render_print(
         orientation, lens_to_paper_mm,
     )
 
-    min_x = float(np.min(projected_paper[:, 0]))
-    max_x = float(np.max(projected_paper[:, 0]))
-    min_y = float(np.min(projected_paper[:, 1]))
-    max_y = float(np.max(projected_paper[:, 1]))
-    projected_width = max_x - min_x
-    projected_height = max_y - min_y
-    pixels_per_mm = min(3.0, 1399.0 / max(projected_width, projected_height))
-    output_width = max(2, int(np.ceil(projected_width * pixels_per_mm)) + 1)
-    output_height = max(2, int(np.ceil(projected_height * pixels_per_mm)) + 1)
-    paper_pixels = _canvas_points(projected_paper, min_x, max_y, pixels_per_mm)
+    # Keep the displayed paper window fixed; tilt changes its projected contents, not its size.
+    canvas_min_x = -paper_width_mm / 2.0
+    canvas_max_y = paper_height_mm / 2.0
+    pixels_per_mm = min(3.0, 1399.0 / max(paper_width_mm, paper_height_mm))
+    output_width = max(2, int(np.ceil(paper_width_mm * pixels_per_mm)) + 1)
+    output_height = max(2, int(np.ceil(paper_height_mm * pixels_per_mm)) + 1)
+    paper_pixels = _canvas_points(
+        projected_paper, canvas_min_x, canvas_max_y, pixels_per_mm
+    )
 
     paper_homography = cv2.getPerspectiveTransform(
         paper_corners.astype(np.float32), paper_pixels
     )
 
-    # Crop to the declared negative aspect ratio, preserving the source image's proportions.
-    normalized_width = max(2, int(round(1800 * negative_width_mm / max(negative_width_mm, negative_height_mm))))
-    normalized_height = max(2, int(round(1800 * negative_height_mm / max(negative_width_mm, negative_height_mm))))
-    source_image = Image.fromarray(source_rgb, mode="RGB")
-    fitted = ImageOps.fit(source_image, (normalized_width, normalized_height), method=Image.Resampling.LANCZOS)
-    source = np.asarray(fitted, dtype=np.uint8)
+    source = source_rgb
     source_height, source_width = source.shape[:2]
 
     negative_print_width = negative_width_mm * magnification
@@ -171,7 +160,7 @@ def render_print(
         image_corners, paper_width_mm, paper_height_mm, lift_mm,
         orientation, lens_to_paper_mm,
     )
-    image_pixels = _canvas_points(projected_image, min_x, max_y, pixels_per_mm)
+    image_pixels = _canvas_points(projected_image, canvas_min_x, canvas_max_y, pixels_per_mm)
     source_corners = np.array(
         [
             [0.0, 0.0],
@@ -183,8 +172,23 @@ def render_print(
     )
     image_homography = cv2.getPerspectiveTransform(source_corners, image_pixels)
 
-    paper_mask = np.zeros((output_height, output_width), dtype=np.uint8)
-    cv2.fillConvexPoly(paper_mask, np.round(paper_pixels).astype(np.int32), 255, cv2.LINE_AA)
+    paper_mask = np.full((output_height, output_width), 255, dtype=np.uint8)
+    printable_corners = np.array(
+        [
+            [-paper_width_mm / 2.0 + border_width_mm, paper_height_mm / 2.0 - border_width_mm],
+            [paper_width_mm / 2.0 - border_width_mm, paper_height_mm / 2.0 - border_width_mm],
+            [paper_width_mm / 2.0 - border_width_mm, -paper_height_mm / 2.0 + border_width_mm],
+            [-paper_width_mm / 2.0 + border_width_mm, -paper_height_mm / 2.0 + border_width_mm],
+        ],
+        dtype=np.float64,
+    )
+    printable_pixels = _canvas_points(
+        printable_corners, canvas_min_x, canvas_max_y, pixels_per_mm
+    )
+    printable_mask = np.zeros((output_height, output_width), dtype=np.uint8)
+    cv2.fillConvexPoly(printable_mask, np.round(printable_pixels).astype(np.int32), 255)
+    white_border_mask = (paper_mask > 0) & (printable_mask == 0)
+
     print_canvas = np.full((output_height, output_width, 3), 255, dtype=np.uint8)
     warped = cv2.warpPerspective(
         source, image_homography, (output_width, output_height),
@@ -195,12 +199,14 @@ def render_print(
         image_homography, (output_width, output_height),
         flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
     )
+    # Crop only after perspective projection, keeping a white inset border on every side.
+    warped_mask = cv2.bitwise_and(warped_mask, printable_mask)
     alpha = warped_mask.astype(np.float32)[:, :, None] / 255.0
     print_canvas = np.clip(
         warped.astype(np.float32) * alpha + print_canvas.astype(np.float32) * (1.0 - alpha),
         0, 255,
     ).astype(np.uint8)
-    print_canvas[paper_mask == 0] = 255
+    print_canvas[paper_mask == 0] = (190, 190, 190)
 
     # Invert the plane homography to find each output pixel's height above the easel.
     inverse = np.linalg.inv(paper_homography)
@@ -263,11 +269,15 @@ def render_print(
         print_canvas = np.clip(result, 0, 255).astype(np.uint8)
         print_canvas[paper_mask == 0] = 255
 
+    print_canvas[white_border_mask] = 255
+
     metrics = {
         "magnification": magnification,
         "lens_to_negative_mm": focal_length_mm * (1.0 + 1.0 / magnification),
         "lens_to_paper_mm": lens_to_paper_mm,
         "theta_degrees": float(np.degrees(theta)),
+        "printable_width_mm": paper_width_mm - 2.0 * border_width_mm,
+        "printable_height_mm": paper_height_mm - 2.0 * border_width_mm,
         "dof_mm": float(dof_mm),
         "diffraction_mm": float(diffraction_diameter_mm),
         "maximum_blur_px": maximum_blur_px,
@@ -306,70 +316,120 @@ def load_uploaded_image(uploaded_file) -> np.ndarray:
 
 def main() -> None:
     st.set_page_config(page_title="Darkroom Enlarger Simulator", layout="wide")
-    st.title("35mm Darkroom Enlarger Simulator")
-    st.caption(
-        "A geometric and optical approximation of a tilted-paper enlarger print. "
-        "Default lens: Schneider Componon 50 mm on a Durst M301."
+    st.markdown(
+        """
+        <style>
+        [data-testid="stAppViewContainer"],
+        [data-testid="stMain"] {
+            height: 100vh;
+            overflow: hidden;
+        }
+        [data-testid="stHeader"] {
+            display: none;
+        }
+        [data-testid="stMainBlockContainer"] {
+            box-sizing: border-box;
+            height: 100vh;
+            max-height: 100vh;
+            overflow: hidden;
+            padding: 0.45rem 1rem 0.25rem;
+        }
+        [data-testid="stVerticalBlock"] {
+            gap: 0.35rem;
+        }
+        [data-testid="stImage"] img {
+            display: block;
+            width: 100%;
+            max-height: 40vh;
+            object-fit: contain;
+        }
+        [data-testid="stMainBlockContainer"] h1 {
+            margin: 0 !important;
+            padding: 0 !important;
+            font-size: 1.45rem !important;
+            line-height: 1.2 !important;
+        }
+        [data-testid="stMainBlockContainer"] h2,
+        [data-testid="stMainBlockContainer"] h3 {
+            margin: 0 !important;
+            padding: 0 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
     )
 
-    with st.sidebar:
-        st.header("Negative and paper")
+    title_column, details_column = st.columns([1.5, 1])
+    with title_column:
+        st.title("35mm Darkroom Enlarger Simulator")
+    with details_column:
+        header_details = st.empty()
+
+    negative_columns = st.columns([1.5, 0.8, 0.8, 0.8, 0.8, 0.9, 1.2])
+    with negative_columns[0]:
         uploaded_file = st.file_uploader(
             "Negative image", type=("png", "jpg", "jpeg", "tif", "tiff")
         )
+    with negative_columns[1]:
         negative_width = st.number_input(
             "Negative width (mm)", min_value=0.1, max_value=500.0, value=36.0, step=0.1
         )
+    with negative_columns[2]:
         negative_height = st.number_input(
             "Negative height (mm)", min_value=0.1, max_value=500.0, value=24.0, step=0.1
         )
-        paper_choice = st.selectbox("Paper size", (*PAPER_PRESETS.keys(), "Custom"))
-        if paper_choice == "Custom":
-            paper_width = st.number_input(
-                "Paper width (mm)", min_value=10.0, max_value=1000.0, value=210.0, step=1.0
-            )
-            paper_height = st.number_input(
-                "Paper height (mm)", min_value=10.0, max_value=1000.0, value=297.0, step=1.0
-            )
-        else:
-            paper_width, paper_height = PAPER_PRESETS[paper_choice]
-
-        magnification_mode = st.radio(
-            "Image sizing", ("Fit", "Fill", "Explicit magnification"), horizontal=False
+    with negative_columns[3]:
+        paper_width = st.number_input(
+            "Easel width (mm)", min_value=10.0, max_value=1000.0, value=210.0, step=1.0
         )
-        if magnification_mode == "Explicit magnification":
-            magnification = st.slider(
-                "Magnification (×)", min_value=0.1, max_value=20.0, value=5.8, step=0.1
-            )
-        else:
-            width_factor = paper_width / negative_width
-            height_factor = paper_height / negative_height
-            magnification = (
-                min(width_factor, height_factor)
-                if magnification_mode == "Fit"
-                else max(width_factor, height_factor)
-            )
-
-        st.header("Enlarger and easel")
+    with negative_columns[4]:
+        paper_height = st.number_input(
+            "Easel height (mm)", min_value=10.0, max_value=1000.0, value=297.0, step=1.0
+        )
+    with negative_columns[5]:
         focal_length = st.slider(
             "Focal length f (mm)", min_value=28, max_value=105, value=50, step=1
         )
+    with negative_columns[6]:
+        lens_to_paper = st.slider(
+            "Lens-to-easel distance (mm)", min_value=float(focal_length) + 1.0,
+            max_value=5000.0, value=max(340.0, float(focal_length) + 1.0), step=1.0,
+            help="Magnification is calculated from this distance and focal length.",
+        )
+
+    max_border_width = max(0.0, min(50.0, (min(paper_width, paper_height) - 1.0) / 2.0))
+    easel_columns = st.columns([0.75, 0.95, 1.0, 1.0, 1.3, 0.95, 0.9])
+    with easel_columns[0]:
         aperture = st.select_slider(
             "Lens aperture", options=APERTURES, value=11.0, format_func=lambda value: f"f/{value:g}"
         )
+    with easel_columns[1]:
         circle_of_confusion = st.slider(
             "Circle of confusion c (mm)", min_value=0.05, max_value=0.50,
             value=0.20, step=0.01,
         )
+    with easel_columns[2]:
         lift = st.slider("Edge lift (mm)", min_value=0, max_value=120, value=40, step=1)
+    with easel_columns[3]:
+        border_width = st.slider(
+            "Border width per side (mm)",
+            min_value=0.0,
+            max_value=max_border_width,
+            value=min(10.0, max_border_width),
+            step=0.5,
+            help="Applied to all four sides: a 10 mm border leaves 277 mm of a 297 mm side.",
+        )
+    with easel_columns[4]:
         orientation = st.selectbox(
             "Lifted edge",
             ("Bottom edge lifted", "Top edge lifted", "Left edge lifted", "Right edge lifted"),
         )
+    with easel_columns[5]:
         focus_offset = st.slider(
             "Focus plane offset (mm)", min_value=-50, max_value=50, value=0, step=1,
             help="Offset from the easel center's nominal focus plane.",
         )
+    with easel_columns[6]:
         show_focus_overlay = st.checkbox("Overlay sharp DoF zone", value=False)
 
     if uploaded_file is None:
@@ -383,27 +443,32 @@ def main() -> None:
             st.stop()
         source_caption = "Uploaded image reference."
 
-    if magnification <= 0:
-        st.error("Magnification must be greater than zero.")
+    if lens_to_paper <= focal_length:
+        st.error(
+            "Lens-to-easel distance must be greater than focal length to form a real image."
+        )
         st.stop()
+    magnification = lens_to_paper / focal_length - 1.0
 
-    lens_to_paper = focal_length * (1.0 + magnification)
     tilt_axis_length = paper_width if orientation in ("Left edge lifted", "Right edge lifted") else paper_height
     if lens_to_paper <= lift / 2.0 + 1.0:
         st.error(
             "These settings place the lifted paper at or beyond the lens plane. "
-            "Increase magnification or focal length, or reduce edge lift."
+            "Increase lens-to-easel distance or reduce edge lift."
         )
         st.stop()
     if lift > tilt_axis_length:
         st.error("Edge lift cannot exceed the paper dimension across the lifted edge.")
         st.stop()
+    if border_width * 2.0 >= min(paper_width, paper_height):
+        st.error("Border width must leave a printable area on every side.")
+        st.stop()
 
     try:
         rendered, focus_error, photo_mask, metrics = render_print(
             source_rgb, negative_width, negative_height, paper_width, paper_height,
-            magnification, focal_length, aperture, circle_of_confusion, lift,
-            orientation, focus_offset,
+            magnification, focal_length, lens_to_paper, aperture, circle_of_confusion, lift,
+            border_width, orientation, focus_offset,
         )
     except ValueError as error:
         st.error(str(error))
@@ -412,39 +477,39 @@ def main() -> None:
     dof_mm = metrics["dof_mm"]
     if show_focus_overlay:
         rendered = add_focus_overlay(rendered, focus_error, photo_mask, dof_mm)
+    encoded, png_bytes = cv2.imencode(
+        ".png", cv2.cvtColor(rendered, cv2.COLOR_RGB2BGR)
+    )
 
-    metric_columns = st.columns(5)
+    metric_columns = st.columns(6)
     metric_columns[0].metric("Magnification", f"{metrics['magnification']:.2f}×")
     metric_columns[1].metric("Tilt angle", f"{metrics['theta_degrees']:.2f}°")
     metric_columns[2].metric("Print-side DoF", f"{dof_mm:.2f} mm")
     metric_columns[3].metric("Diffraction diameter", f"{metrics['diffraction_mm']:.3f} mm")
     metric_columns[4].metric("Maximum blur radius", f"{metrics['maximum_blur_px']:.2f} px")
-    st.caption(
-        f"Conjugate distances: lens to negative u = {metrics['lens_to_negative_mm']:.1f} mm; "
-        f"lens to paper v = {metrics['lens_to_paper_mm']:.1f} mm."
+    header_details.caption(
+        f"Durst M301 · Schneider Componon 50 mm · "
+        f"u {metrics['lens_to_negative_mm']:.1f} mm / v {metrics['lens_to_paper_mm']:.1f} mm"
     )
+    with metric_columns[5]:
+        if encoded:
+            st.download_button(
+                "Download PNG",
+                data=png_bytes.tobytes(),
+                file_name="darkroom_enlarger_print.png",
+                mime="image/png",
+                width="stretch",
+            )
+        else:
+            st.error("The simulated print could not be encoded as PNG.")
 
     print_column, original_column = st.columns(2)
     with print_column:
-        st.subheader("Simulated print")
-        st.image(rendered, use_container_width=True)
-        if show_focus_overlay:
-            st.caption("Green tint marks the sharp DoF band; blur remains visible outside it.")
+        st.markdown("**Simulated print**")
+        st.image(rendered, width="stretch")
     with original_column:
-        st.subheader("Original reference")
-        st.image(source_rgb, use_container_width=True, caption=source_caption)
-        st.caption("The print image is center-cropped to match the selected negative aspect ratio.")
-
-    success, png_bytes = cv2.imencode(".png", cv2.cvtColor(rendered, cv2.COLOR_RGB2BGR))
-    if not success:
-        st.error("The simulated print could not be encoded as PNG.")
-    else:
-        st.download_button(
-            "Download simulated PNG",
-            data=png_bytes.tobytes(),
-            file_name="darkroom_enlarger_print.png",
-            mime="image/png",
-        )
+        st.markdown("**Original reference**")
+        st.image(source_rgb, width="stretch", caption=source_caption)
 
 
 if __name__ == "__main__":
