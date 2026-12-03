@@ -37,7 +37,7 @@ def make_test_chart(width: int = 1200, height: int = 800) -> np.ndarray:
         cv2.line(chart, center, endpoint, dark, 1, cv2.LINE_AA)
 
     cv2.putText(
-        chart, "35mm DARKROOM TEST CHART", (45, 70),
+        chart, "DARKROOM TEST CHART", (45, 70),
         cv2.FONT_HERSHEY_SIMPLEX, 1.15, dark, 2, cv2.LINE_AA,
     )
     cv2.putText(
@@ -335,7 +335,7 @@ def main() -> None:
             padding: 0.45rem 1rem 0.25rem;
         }
         [data-testid="stVerticalBlock"] {
-            gap: 0.35rem;
+            gap: 1rem;
         }
         [data-testid="stImage"] img {
             display: block;
@@ -361,14 +361,16 @@ def main() -> None:
 
     title_column, details_column = st.columns([1.5, 1])
     with title_column:
-        st.title("35mm Darkroom Enlarger Simulator")
+        st.title("Darkroom Enlarger Perspective Simulator")
     with details_column:
         header_details = st.empty()
+
+    st.markdown("<div style='height: 0.35rem'></div>", unsafe_allow_html=True)
 
     negative_columns = st.columns([1.5, 0.8, 0.8, 0.8, 0.8, 0.9, 1.2])
     with negative_columns[0]:
         uploaded_file = st.file_uploader(
-            "Negative image", type=("png", "jpg", "jpeg", "tif", "tiff")
+            "Photo", type=("png", "jpg", "jpeg", "tif", "tiff")
         )
     with negative_columns[1]:
         negative_width = st.number_input(
@@ -380,11 +382,11 @@ def main() -> None:
         )
     with negative_columns[3]:
         paper_width = st.number_input(
-            "Easel width (mm)", min_value=10.0, max_value=1000.0, value=210.0, step=1.0
+            "Easel width (mm)", min_value=10.0, max_value=1000.0, value=150.0, step=1.0
         )
     with negative_columns[4]:
         paper_height = st.number_input(
-            "Easel height (mm)", min_value=10.0, max_value=1000.0, value=297.0, step=1.0
+            "Easel height (mm)", min_value=10.0, max_value=1000.0, value=100.0, step=1.0
         )
     with negative_columns[5]:
         focal_length = st.slider(
@@ -487,10 +489,10 @@ def main() -> None:
     metric_columns[2].metric("Print-side DoF", f"{dof_mm:.2f} mm")
     metric_columns[3].metric("Diffraction diameter", f"{metrics['diffraction_mm']:.3f} mm")
     metric_columns[4].metric("Maximum blur radius", f"{metrics['maximum_blur_px']:.2f} px")
-    header_details.caption(
-        f"Durst M301 · Schneider Componon 50 mm · "
-        f"u {metrics['lens_to_negative_mm']:.1f} mm / v {metrics['lens_to_paper_mm']:.1f} mm"
-    )
+    # header_details.caption(
+    #     f"Schneider Componon 50 mm · "
+    #     f"u {metrics['lens_to_negative_mm']:.1f} mm / v {metrics['lens_to_paper_mm']:.1f} mm"
+    # )
     with metric_columns[5]:
         if encoded:
             st.download_button(
